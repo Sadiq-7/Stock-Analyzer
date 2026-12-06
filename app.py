@@ -1,8 +1,12 @@
 """Streamlit entry point for the interactive stock analytics dashboard."""
 
 import logging
+import sys
+from pathlib import Path
 
 import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from stock_market_analysis.config import get_settings
 from stock_market_analysis.dashboard.pages import (
