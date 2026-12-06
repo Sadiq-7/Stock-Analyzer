@@ -17,6 +17,7 @@ dependencies = [
   "pyarrow==26.0.0",
   "pyspark==4.2.0",
   "pymongo==4.19.0",
+  "yfinance>=0.2.66,<2",
 ]
 
 [project.scripts]

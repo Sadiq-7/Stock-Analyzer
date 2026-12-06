@@ -1,5 +1,8 @@
 venv/
 .venv/
+.env
+.env.*
+!.env.example
 data/
 __pycache__/
 *.pyc
@@ -8,6 +11,7 @@ build/
 dist/
 *.egg-info/
 spark-warehouse/
+ml_runs/
 metastore_db/
 derby.log
 .ipynb_checkpoints/

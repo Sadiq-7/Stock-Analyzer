@@ -15,6 +15,8 @@ COMMANDS = {
     "explore-returns": ("Inspect raw daily returns", "ingestion.raw_data", "explore_returns"),
     "inspect-metadata": ("Inspect stock metadata", "ingestion.raw_data", "inspect_metadata"),
     "build-clean": ("Build adjusted Parquet data", "preprocessing.cleaning", "build_clean_data"),
+    "download-data": ("Download genuine Yahoo historical stock data", "ingestion.downloader", "download_historical_data"),
+    "build-clean-yahoo": ("Build Parquet from raw Yahoo data", "preprocessing.cleaning", "build_yahoo_clean_data"),
     "split-candidates": ("Find candidate split events", "preprocessing.corporate_actions", "find_split_candidates"),
     "review-splits": ("Review split-ratio candidates", "preprocessing.corporate_actions", "review_split_smoothing"),
     "summary": ("Create the ten-year stock summary", "analytics.returns", "run_ten_year_summary"),
@@ -23,12 +25,14 @@ COMMANDS = {
     "moving-average": ("Analyze moving-average crossovers", "analytics.moving_average", "run_moving_average_analysis"),
     "isolated-drops": ("Inspect isolated daily stock drops", "analytics.diagnostics", "inspect_isolated_drops"),
     "model": ("Run the existing ML baseline", "machine_learning.baseline", "run_baseline_model"),
-    "load-mongo": ("Replace MongoDB data from Parquet", "mongodb.loader", "load_clean_data"),
+    "load-mongo": ("Validate and upsert MongoDB data from Parquet", "mongodb.loader", "load_clean_data"),
     "mongo": ("Open the MongoDB analysis menu", "mongodb.app", "run_mongo_app"),
-    "mongo-index-crud": ("Run the MongoDB index and CRUD demo", "mongodb.index_crud", "run_index_crud_demo"),
+    "mongo-index-crud": ("Inspect MongoDB indexes and query plans", "mongodb.index_crud", "run_index_crud_demo"),
     "compare-timing": ("Compare MongoDB and Spark query timing", "mongodb.benchmark", "compare_query_timing"),
     "charts": ("Generate project charts", "dashboard.charts", "generate_charts"),
     "test-spark": ("Run a Spark startup smoke test", "runtime", "run_spark_smoke_test"),
+    "hadoop-analytics": ("Run Hadoop Streaming stock and industry analytics", "hadoop.streaming", "run_hadoop_analytics"),
+    "verify-models": ("Verify native Spark model save and reload parity", "machine_learning.verification", "verify_latest_model_artifacts"),
 }
 
 LEGACY_COMMANDS = {
@@ -54,12 +58,19 @@ LEGACY_COMMANDS = {
 }
 
 
-def _run(command: str) -> None:
+def _run(command: str, arguments: argparse.Namespace | None = None) -> None:
     if command not in COMMANDS:
         raise ValueError(f"Unknown command: {command}")
     _, module_name, function_name = COMMANDS[command]
     module = importlib.import_module(f"stock_market_analysis.{module_name}")
     function = getattr(module, function_name)
+    if command == "download-data":
+        function(
+            symbols=arguments.symbols if arguments else None,
+            start=arguments.start if arguments else "2011-05-02",
+            end=arguments.end if arguments else "2021-04-30",
+        )
+        return
     function()
 
 
@@ -88,6 +99,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command, (help_text, _, _) in COMMANDS.items():
-        subparsers.add_parser(command, help=help_text)
+        command_parser = subparsers.add_parser(command, help=help_text)
+        if command == "download-data":
+            command_parser.add_argument(
+                "--symbols",
+                nargs="+",
+                help="Project symbols or Yahoo tickers to download",
+            )
+            command_parser.add_argument(
+                "--start",
+                default="2011-05-02",
+                help="Inclusive historical start date (YYYY-MM-DD)",
+            )
+            command_parser.add_argument(
+                "--end",
+                default="2021-04-30",
+                help="Exclusive historical end date (YYYY-MM-DD)",
+            )
     arguments = parser.parse_args(argv)
-    return run_command(arguments.command)
+    configure_logging()
+    try:
+        _run(arguments.command, arguments)
+    except Exception:
+        logger.exception("Command '%s' failed", arguments.command)
+        return 1
+    return 0

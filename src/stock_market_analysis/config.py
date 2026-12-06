@@ -18,6 +18,8 @@ class Settings:
     project_root: Path
     data_dir: Path
     raw_stocks_dir: Path
+    yahoo_actions_dir: Path
+    validation_report_path: Path
     metadata_path: Path
     clean_parquet_path: Path
     results_dir: Path
@@ -33,6 +35,7 @@ class Settings:
     mongo_uri: str
     mongo_database: str
     mongo_collection: str
+    mongo_metadata_collection: str
     spark_master: str
 
 
@@ -48,6 +51,13 @@ def get_settings() -> Settings:
         data_dir=data_dir,
         raw_stocks_dir=_configured_path(
             "STOCK_ANALYSIS_STOCKS_DIR", data_dir / "stocks"
+        ),
+        yahoo_actions_dir=_configured_path(
+            "STOCK_ANALYSIS_YAHOO_ACTIONS", data_dir / "yahoo_actions"
+        ),
+        validation_report_path=_configured_path(
+            "STOCK_ANALYSIS_VALIDATION_REPORT",
+            data_dir / "validation_report.csv",
         ),
         metadata_path=_configured_path(
             "STOCK_ANALYSIS_METADATA", data_dir / "stock_metadata.csv"
@@ -89,5 +99,8 @@ def get_settings() -> Settings:
         ),
         mongo_database=os.environ.get("STOCK_ANALYSIS_MONGO_DATABASE", "stockdb"),
         mongo_collection=os.environ.get("STOCK_ANALYSIS_MONGO_COLLECTION", "prices"),
+        mongo_metadata_collection=os.environ.get(
+            "STOCK_ANALYSIS_MONGO_METADATA_COLLECTION", "stock_metadata"
+        ),
         spark_master=os.environ.get("STOCK_ANALYSIS_SPARK_MASTER", "local[*]"),
     )

@@ -122,6 +122,31 @@ def load_price_data(
     for column in PRICE_COLUMNS:
         if column in frame.columns and column not in {"Stock", "Date"}:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    price_columns = [
+        column
+        for column in ["Open", "High", "Low", "Close", "AdjOpen", "AdjHigh", "AdjLow", "AdjClose"]
+        if column in frame.columns
+    ]
+    if price_columns:
+        invalid_prices = frame[price_columns].le(0).any(axis=1) | frame[price_columns].isna().any(axis=1)
+        if invalid_prices.any():
+            frame = frame.loc[~invalid_prices].copy()
+    if "Volume" in frame.columns:
+        frame = frame.loc[frame["Volume"].isna() | frame["Volume"].ge(0)].copy()
+    if "Open" in frame.columns and {"High", "Low", "Close"} <= set(frame.columns):
+        invalid_ohlc = (
+            (frame["High"] < frame["Open"])
+            | (frame["High"] < frame["Low"])
+            | (frame["High"] < frame["Close"])
+            | (frame["Low"] > frame["Open"])
+            | (frame["Low"] > frame["High"])
+            | (frame["Low"] > frame["Close"])
+        )
+        frame = frame.loc[~invalid_ohlc.fillna(False)].copy()
+    if frame.empty:
+        raise DashboardDataError(
+            "No valid positive-price OHLC records remain after data validation."
+        )
     return frame.reset_index(drop=True)
 
 
@@ -198,48 +223,47 @@ def select_date_range(frame: pd.DataFrame, key: str) -> pd.DataFrame:
 
 
 def mongo_range_analytics() -> pd.DataFrame:
-    """Run an actual MongoDB aggregate for average daily range by stock."""
+    """Run genuine MongoDB stock-level range and return aggregations."""
     settings = get_settings()
     try:
-        from pymongo import MongoClient
-    except ImportError as exc:
-        raise DashboardDataError(
-            "MongoDB analytics requires PyMongo. Install requirements.txt."
-        ) from exc
-    pipeline = [
-        {"$match": {"Close": {"$gt": 0}, "High": {"$exists": True}, "Low": {"$exists": True}}},
-        {
-            "$group": {
-                "_id": "$Stock",
-                "days": {"$sum": 1},
-                "avg_range_pct": {
-                    "$avg": {
-                        "$multiply": [
-                            {
-                                "$divide": [
-                                    {"$subtract": ["$High", "$Low"]},
-                                    "$Close",
-                                ]
-                            },
-                            100,
-                        ]
-                    }
-                },
-            }
-        },
-        {"$sort": {"avg_range_pct": -1}},
-    ]
-    try:
-        with MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=3000) as client:
-            rows = list(
-                client[settings.mongo_database][settings.mongo_collection].aggregate(
-                    pipeline, allowDiskUse=True
-                )
-            )
+        from stock_market_analysis.mongodb.analytics import run_stock_analytics
+
+        rows = run_stock_analytics(settings)
     except Exception as exc:
-        raise DashboardDataError(f"MongoDB analytics query failed: {exc}") from exc
+        if isinstance(exc, ImportError):
+            raise DashboardDataError(
+                "MongoDB analytics requires PyMongo. Install requirements.txt."
+            ) from exc
+        raise DashboardDataError(
+            f"MongoDB stock analytics failed ({type(exc).__name__}). "
+            "Check the configured service and loaded price collection."
+        ) from exc
     if not rows:
         raise DashboardDataError(
             "MongoDB returned no stock range results. Load cleaned records first."
         )
-    return pd.DataFrame(rows).rename(columns={"_id": "Stock"})
+    return pd.DataFrame(rows)
+
+
+def mongo_industry_analytics() -> pd.DataFrame:
+    """Run a MongoDB aggregation grouped by genuine Yahoo Industry metadata."""
+    settings = get_settings()
+    try:
+        from stock_market_analysis.mongodb.analytics import run_industry_analytics
+
+        rows = run_industry_analytics(settings)
+    except Exception as exc:
+        if isinstance(exc, ImportError):
+            raise DashboardDataError(
+                "MongoDB analytics requires PyMongo. Install requirements.txt."
+            ) from exc
+        raise DashboardDataError(
+            f"MongoDB industry analytics failed ({type(exc).__name__}). "
+            "Load company metadata and check the configured service."
+        ) from exc
+    if not rows:
+        raise DashboardDataError(
+            "MongoDB returned no industry results. Load genuine company metadata "
+            "with the price records first."
+        )
+    return pd.DataFrame(rows)

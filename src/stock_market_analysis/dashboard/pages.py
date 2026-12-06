@@ -13,11 +13,17 @@ from stock_market_analysis.dashboard.data import (
     DashboardDataError,
     get_price_data,
     get_stock_symbols,
+    mongo_industry_analytics,
     mongo_range_analytics,
     read_csv_data,
     select_date_range,
 )
 from stock_market_analysis.dashboard.indicators import add_technical_indicators
+from stock_market_analysis.hadoop.streaming import latest_hadoop_output
+from stock_market_analysis.machine_learning.artifacts import (
+    latest_complete_ml_run,
+    read_ml_metadata,
+)
 
 COLORS = {
     "background": "#0B1018",
@@ -629,12 +635,41 @@ def render_machine_learning() -> None:
     settings = get_settings()
     _page_header(
         "Machine learning",
-        "Only persisted outputs from actual model runs are displayed.",
+        "Historical holdout direction predictions for the 20-observation target; "
+        "not guaranteed future returns or exact price forecasts.",
         "PREDICTIVE MODEL",
     )
-    metrics = _read_optional_csv(settings.ml_metrics_path, "Model metrics")
-    predictions = _read_optional_csv(settings.ml_predictions_path, "Test predictions")
-    importance = _read_optional_csv(settings.feature_importance_path, "Feature importance")
+    run_dir = latest_complete_ml_run(settings.results_dir / "ml_runs")
+    if run_dir is None:
+        metrics_path = settings.ml_metrics_path
+        predictions_path = settings.ml_predictions_path
+        importance_path = settings.feature_importance_path
+    else:
+        metrics_path = run_dir / "metrics.csv"
+        predictions_path = run_dir / "predictions.csv"
+        importance_path = run_dir / "feature_importance.csv"
+        st.caption(f"Showing persisted run `{run_dir.name}`.")
+        metadata = read_ml_metadata(run_dir)
+        unavailable_models = []
+        for model_name, model_info in metadata["models"].items():
+            artifact_path = run_dir / model_info["artifact"]
+            if (
+                model_info["artifact_status"] != "saved"
+                or not artifact_path.is_dir()
+            ):
+                detail = model_info.get(
+                    "artifact_error", "model artifact is missing"
+                )
+                unavailable_models.append(f"{model_name}: {detail}")
+        if unavailable_models:
+            st.warning(
+                "This run's genuine holdout metrics and predictions are available, "
+                "but its trained model artifacts are incomplete: "
+                + "; ".join(unavailable_models)
+            )
+    metrics = _read_optional_csv(metrics_path, "Model metrics")
+    predictions = _read_optional_csv(predictions_path, "Test predictions")
+    importance = _read_optional_csv(importance_path, "Feature importance")
     if metrics is None or predictions is None:
         st.info(
             "Saved prediction artifacts were not found. After installing the "
@@ -644,18 +679,75 @@ def render_machine_learning() -> None:
         )
         return
     if not metrics.empty:
-        st.subheader("Out-of-sample model metrics")
+        st.subheader("Historical holdout model metrics")
+        st.caption(
+            "Accuracy, precision, recall, F1, up rates, and ROC AUC use fractions "
+            "from 0 to 1; ROC AUC is unavailable for a stock with only one class."
+        )
         st.dataframe(metrics, width="stretch", hide_index=True)
         if {"model", "accuracy"} <= set(metrics.columns):
+            chart_metrics = metrics
+            if "scope" in chart_metrics.columns:
+                chart_metrics = chart_metrics.loc[
+                    chart_metrics["scope"] == "pooled"
+                ]
             chart = px.bar(
-                metrics,
+                chart_metrics,
                 x="model",
                 y="accuracy",
                 color="model",
-                labels={"accuracy": "Accuracy (fraction)"},
+                labels={"accuracy": "Pooled holdout accuracy (fraction)"},
                 color_discrete_sequence=[COLORS["teal"], COLORS["blue"]],
             )
             _chart(chart, 320)
+
+    if run_dir is not None:
+        validation_metrics_path = run_dir / "validation_metrics.csv"
+        if validation_metrics_path.is_file():
+            validation_metrics = _read_optional_csv(
+                validation_metrics_path, "Validation metrics"
+            )
+            if validation_metrics is not None and not validation_metrics.empty:
+                st.subheader("Chronological validation model selection")
+                st.caption(
+                    "Candidate settings were selected on the historical validation "
+                    "period only; the final holdout is reported separately."
+                )
+                pooled_validation = validation_metrics.loc[
+                    validation_metrics["scope"] == "pooled"
+                ]
+                st.dataframe(
+                    pooled_validation,
+                    width="stretch",
+                    hide_index=True,
+                )
+        diagnostics_path = run_dir / "probability_summary.csv"
+        if diagnostics_path.is_file():
+            probability_summary = _read_optional_csv(
+                diagnostics_path, "Probability summary"
+            )
+            if probability_summary is not None and not probability_summary.empty:
+                with st.expander("Class balance and probability diagnostics"):
+                    for filename, title in (
+                        ("class_balance.csv", "Class balance by chronological split"),
+                        ("feature_diagnostics.csv", "Training-only feature diagnostics"),
+                    ):
+                        diagnostic_path = run_dir / filename
+                        if diagnostic_path.is_file():
+                            diagnostic = _read_optional_csv(diagnostic_path, title)
+                            if diagnostic is not None:
+                                st.markdown(f"**{title}**")
+                                st.dataframe(
+                                    diagnostic,
+                                    width="stretch",
+                                    hide_index=True,
+                                )
+                    st.markdown("**Predicted probability distribution by actual class**")
+                    st.dataframe(
+                        probability_summary,
+                        width="stretch",
+                        hide_index=True,
+                    )
 
     if not predictions.empty and {"Stock", "Date", "label", "prediction"} <= set(predictions.columns):
         predictions["Date"] = pd.to_datetime(predictions["Date"], errors="coerce")
@@ -750,25 +842,69 @@ def render_machine_learning() -> None:
         )
         _chart(chart, 350)
     st.caption(
-        "The current model target is the direction of adjusted closing price "
-        "20 trading days ahead. Prediction charts show direction classes, not "
-        "forecast prices. Historical test metrics are not investment advice."
+        "Prediction dates are feature dates; each actual direction label is "
+        "measured 20 trading observations later. These retrospective holdout "
+        "results do not guarantee future returns or predict exact prices."
     )
 
 
 def _hadoop_frame(uploaded_file) -> pd.DataFrame:
-    columns = ["Stock", "trading_days", "average_range_pct", "largest_range_pct"]
+    settings = get_settings()
+    output_path = latest_hadoop_output(settings.results_dir)
+    source = uploaded_file or output_path or settings.hadoop_results_path
+    if uploaded_file is None and not Path(source).is_file():
+        return pd.DataFrame()
     if uploaded_file is not None:
-        frame = pd.read_csv(uploaded_file, sep="\t", header=None, names=columns)
+        uploaded_file.seek(0)
+        header = pd.read_csv(uploaded_file, sep="\t", nrows=0)
+        uploaded_file.seek(0)
+        frame = (
+            pd.read_csv(uploaded_file, sep="\t")
+            if {"scope", "group"} <= set(header.columns)
+            else pd.read_csv(
+                uploaded_file,
+                sep="\t",
+                header=None,
+                names=[
+                    "group",
+                    "observations",
+                    "average_range_pct",
+                    "maximum_range_pct",
+                ],
+            )
+        )
     else:
-        path = get_settings().hadoop_results_path
-        if not path.is_file():
-            return pd.DataFrame()
-        frame = pd.read_csv(path, sep="\t", header=None, names=columns)
-    frame["trading_days"] = pd.to_numeric(frame["trading_days"], errors="coerce")
-    frame["average_range_pct"] = pd.to_numeric(frame["average_range_pct"], errors="coerce")
-    frame["largest_range_pct"] = pd.to_numeric(frame["largest_range_pct"], errors="coerce")
-    return frame.dropna(subset=["Stock", "average_range_pct"])
+        path = Path(source)
+        header = pd.read_csv(path, sep="\t", nrows=0)
+        frame = (
+            pd.read_csv(path, sep="\t")
+            if {"scope", "group"} <= set(header.columns)
+            else pd.read_csv(
+                path,
+                sep="\t",
+                header=None,
+                names=[
+                    "group",
+                    "observations",
+                    "average_range_pct",
+                    "maximum_range_pct",
+                ],
+            )
+        )
+    if "scope" not in frame.columns:
+        frame["scope"] = "stock"
+    if "group" not in frame.columns and "Stock" in frame.columns:
+        frame = frame.rename(columns={"Stock": "group"})
+    for column in (
+        "observations",
+        "average_range_pct",
+        "maximum_range_pct",
+        "average_return_pct",
+        "period_adjusted_return_pct",
+    ):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame.dropna(subset=["group", "average_range_pct"])
 
 
 def render_big_data(source: str) -> None:
@@ -780,7 +916,12 @@ def render_big_data(source: str) -> None:
     )
 
     parquet_path = settings.clean_parquet_path
-    parquet_files = list(parquet_path.rglob("*.parquet")) if parquet_path.is_dir() else []
+    if parquet_path.is_dir():
+        parquet_files = list(parquet_path.rglob("*.parquet"))
+    elif parquet_path.is_file() and parquet_path.suffix.lower() == ".parquet":
+        parquet_files = [parquet_path]
+    else:
+        parquet_files = []
     parquet_bytes = sum(path.stat().st_size for path in parquet_files)
     metrics = st.columns(4)
     metrics[0].metric("Selected source", source)
@@ -822,13 +963,13 @@ def render_big_data(source: str) -> None:
     mongo_result = st.session_state.get("mongo_range_result")
     if isinstance(mongo_result, pd.DataFrame) and not mongo_result.empty:
         chart = px.bar(
-            mongo_result.head(15).sort_values("avg_range_pct"),
-            x="avg_range_pct",
+            mongo_result.head(15).sort_values("average_range_pct"),
+            x="average_range_pct",
             y="Stock",
             orientation="h",
-            color="avg_range_pct",
+            color="average_range_pct",
             color_continuous_scale=["#192434", "#40D6BE"],
-            labels={"avg_range_pct": "Average daily range (%)"},
+            labels={"average_range_pct": "Average daily range (%)"},
         )
         _chart(chart, 420)
         st.dataframe(mongo_result, width="stretch", hide_index=True)
@@ -837,11 +978,38 @@ def render_big_data(source: str) -> None:
             f"MongoDB target: `{settings.mongo_database}.{settings.mongo_collection}`. "
             "Run the analysis button to query the configured database."
         )
+    if st.button("Run MongoDB industry analysis", type="secondary"):
+        try:
+            with st.spinner("Querying genuine company metadata and prices…"):
+                industry_result = mongo_industry_analytics()
+            st.session_state["mongo_industry_result"] = industry_result
+            st.success(
+                f"Loaded {len(industry_result):,} actual MongoDB industry aggregates."
+            )
+        except DashboardDataError as exc:
+            st.error(str(exc))
+    industry_result = st.session_state.get("mongo_industry_result")
+    if isinstance(industry_result, pd.DataFrame) and not industry_result.empty:
+        st.caption(
+            "Industry groups use genuine Yahoo Finance metadata; averages are "
+            "observation-weighted and are not index returns."
+        )
+        chart = px.bar(
+            industry_result.head(15).sort_values("average_range_pct"),
+            x="average_range_pct",
+            y="Industry",
+            orientation="h",
+            color="average_range_pct",
+            color_continuous_scale=["#192434", "#83A9FF"],
+            labels={"average_range_pct": "Average daily range (%)"},
+        )
+        _chart(chart, max(360, 28 * min(len(industry_result), 15)))
+        st.dataframe(industry_result, width="stretch", hide_index=True)
 
     st.markdown("#### Hadoop MapReduce output")
     st.caption(
-        "Load an actual Hadoop Streaming reducer output (tab-separated: "
-        "stock, observation count, average range %, largest range %)."
+        "Shows the latest non-overwriting Hadoop Streaming result when available. "
+        "Industry aggregates use genuine provider metadata and are not sector indexes."
     )
     uploaded_file = st.file_uploader(
         "Reducer output (.tsv/.txt)", type=["tsv", "txt"], key="hadoop_output"
@@ -852,21 +1020,53 @@ def render_big_data(source: str) -> None:
         st.error(f"Could not read Hadoop reducer output: {exc}")
         hadoop = pd.DataFrame()
     if not hadoop.empty:
-        chart = px.bar(
-            hadoop.sort_values("average_range_pct"),
-            x="average_range_pct",
-            y="Stock",
-            orientation="h",
-            color="average_range_pct",
-            color_continuous_scale=["#192434", "#83A9FF"],
-            labels={"average_range_pct": "Average daily range (%)"},
-            hover_data=["trading_days", "largest_range_pct"],
-        )
-        _chart(chart, max(360, 30 * len(hadoop)))
+        stock_rows = hadoop.loc[hadoop["scope"] == "stock"]
+        industry_rows = hadoop.loc[hadoop["scope"] == "industry"]
+        if not stock_rows.empty:
+            chart = px.bar(
+                stock_rows.sort_values("average_range_pct"),
+                x="average_range_pct",
+                y="group",
+                orientation="h",
+                color="average_range_pct",
+                color_continuous_scale=["#192434", "#83A9FF"],
+                labels={"average_range_pct": "Average daily range (%)", "group": "Stock"},
+                hover_data=[
+                    column
+                    for column in (
+                        "observations",
+                        "maximum_range_pct",
+                        "average_return_pct",
+                        "period_adjusted_return_pct",
+                    )
+                    if column in stock_rows
+                ],
+            )
+            _chart(chart, max(360, 30 * len(stock_rows)))
+        if not industry_rows.empty:
+            st.subheader("Industry-level MapReduce results")
+            industry_chart = px.bar(
+                industry_rows.sort_values("average_range_pct"),
+                x="average_range_pct",
+                y="group",
+                orientation="h",
+                color="average_range_pct",
+                color_discrete_sequence=[COLORS["blue"]],
+                labels={
+                    "average_range_pct": "Average daily range (%)",
+                    "group": "Industry",
+                },
+                hover_data=[
+                    column
+                    for column in ("observations", "maximum_range_pct", "average_return_pct")
+                    if column in industry_rows
+                ],
+            )
+            _chart(industry_chart, max(360, 28 * len(industry_rows)))
         st.dataframe(hadoop, width="stretch", hide_index=True)
     elif uploaded_file is None:
         st.info(
-            f"No reducer output found at `{settings.hadoop_results_path}`. "
-            "Upload a real output file or configure "
-            "`STOCK_ANALYSIS_HADOOP_RESULTS`; no sample values are supplied."
+            "No real reducer output is available. Run "
+            "`python -m stock_market_analysis hadoop-analytics` on a configured "
+            "Hadoop Streaming cluster or upload an actual output file."
         )

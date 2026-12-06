@@ -12,7 +12,11 @@ def connect_mongo(settings: Settings | None = None):
             "PyMongo is required for MongoDB workflows. Install requirements.txt first."
         ) from exc
     settings = settings or get_settings()
-    return MongoClient(settings.mongo_uri)
+    return MongoClient(
+        settings.mongo_uri,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+    )
 
 
 def get_prices_collection(client, settings: Settings | None = None):

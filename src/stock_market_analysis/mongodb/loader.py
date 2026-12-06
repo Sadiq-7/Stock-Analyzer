@@ -1,87 +1,103 @@
-"""Load the cleaned Parquet dataset into MongoDB."""
+"""Idempotently ingest validated cleaned prices and genuine company metadata."""
 
 import logging
-import time
 
 from stock_market_analysis.config import Settings, get_settings
 from stock_market_analysis.mongodb.connection import (
     connect_mongo,
     get_prices_collection,
 )
+from stock_market_analysis.mongodb.schema import (
+    metadata_document,
+    prepare_metadata_frame,
+    prepare_price_frame,
+    price_document,
+)
 
 logger = logging.getLogger(__name__)
-INSERT_BATCH_SIZE = 10_000
+UPSERT_BATCH_SIZE = 1000
+
+
+def _upsert_documents(collection, documents: list[dict], key_fields: list[str]) -> int:
+    from pymongo import UpdateOne
+
+    for start in range(0, len(documents), UPSERT_BATCH_SIZE):
+        batch = documents[start : start + UPSERT_BATCH_SIZE]
+        operations = [
+            UpdateOne(
+                {key: document[key] for key in key_fields},
+                {"$set": document},
+                upsert=True,
+            )
+            for document in batch
+        ]
+        if operations:
+            collection.bulk_write(operations, ordered=False)
+    return len(documents)
 
 
 def load_clean_data(settings: Settings | None = None) -> int:
-    """Replace the configured collection with cleaned data in bounded batches."""
+    """Validate before writing; upsert by stock/date without dropping collections."""
     settings = settings or get_settings()
-    if not settings.clean_parquet_path.exists():
+    if not settings.clean_parquet_path.is_file():
         raise FileNotFoundError(
             f"Cleaned Parquet dataset not found: {settings.clean_parquet_path}"
         )
     try:
         import pandas as pd
+        from pymongo import ASCENDING
     except ImportError as exc:
         raise RuntimeError(
-            "Pandas is required to load Parquet data. Install requirements.txt first."
+            "Pandas and PyMongo are required. Install project requirements first."
         ) from exc
+
+    source = pd.read_parquet(settings.clean_parquet_path)
+    prices, duplicate_rows = prepare_price_frame(source)
+    price_documents = [price_document(row) for row in prices.to_dict("records")]
+    metadata_documents = []
+    if settings.metadata_path.is_file():
+        metadata = prepare_metadata_frame(pd.read_csv(settings.metadata_path))
+        metadata_documents = [
+            metadata_document(row) for row in metadata.to_dict("records")
+        ]
 
     client = connect_mongo(settings)
     try:
+        database = client[settings.mongo_database]
         collection = get_prices_collection(client, settings)
-        frame = pd.read_parquet(settings.clean_parquet_path)
-        frame["Stock"] = frame["Stock"].astype(str)
-        frame["Date"] = pd.to_datetime(frame["Date"])
-        frame = (
-            frame[
-                [
-                    "Stock",
-                    "Date",
-                    "Open",
-                    "High",
-                    "Low",
-                    "Close",
-                    "Volume",
-                    "AdjClose",
-                    "ret",
-                ]
-            ]
-            .rename(columns={"ret": "Return"})
-            .sort_values(["Stock", "Date"])
+        collection.create_index(
+            [("Stock", ASCENDING), ("Date", ASCENDING)],
+            unique=True,
+            name="stock_date_unique",
         )
-        records = (
-            frame.astype(object)
-            .where(frame.notna(), None)
-            .to_dict("records")
+        inserted_or_updated = _upsert_documents(
+            collection, price_documents, ["Stock", "Date"]
         )
-
-        logger.warning(
-            "Replacing all documents in %s.%s",
-            settings.mongo_database,
-            settings.mongo_collection,
+        metadata_count = 0
+        if metadata_documents:
+            metadata_collection = database[settings.mongo_metadata_collection]
+            metadata_collection.create_index(
+                [("Stock", ASCENDING)], unique=True, name="stock_unique"
+            )
+            metadata_count = _upsert_documents(
+                metadata_collection, metadata_documents, ["Stock"]
+            )
+        logger.info(
+            "MongoDB upserted %d validated price records (%d exact duplicate rows "
+            "collapsed) and %d company metadata records",
+            inserted_or_updated,
+            duplicate_rows,
+            metadata_count,
         )
-        collection.drop()
-        started = time.perf_counter()
-        inserted = 0
-        for start in range(0, len(records), INSERT_BATCH_SIZE):
-            rows = records[start : start + INSERT_BATCH_SIZE]
-            if rows:
-                collection.insert_many(rows, ordered=False)
-                inserted += len(rows)
-        elapsed = time.perf_counter() - started
-        print(f"Inserted {inserted} documents in {elapsed:.1f} s")
-        print("Documents in collection:", collection.count_documents({}))
-        print("Sample document:", collection.find_one({"Stock": "TCS"}))
-        stats = client[settings.mongo_database].command("dbstats")
         print(
-            f"Data size: {stats['dataSize'] / 1e6:.1f} MB | "
-            f"storage on disk: {stats['storageSize'] / 1e6:.1f} MB"
+            f"Validated {len(source):,} source rows; collapsed "
+            f"{duplicate_rows:,} exact duplicate rows; upserted "
+            f"{inserted_or_updated:,} prices and {metadata_count:,} metadata records "
+            f"into {settings.mongo_database}.{settings.mongo_collection}."
         )
-        logger.info("Inserted %s documents", inserted)
-        return inserted
+        return inserted_or_updated
     except Exception:
-        logger.exception("MongoDB load failed")
+        logger.exception("MongoDB ingestion failed; existing documents were not dropped")
         raise
     finally:
         client.close()

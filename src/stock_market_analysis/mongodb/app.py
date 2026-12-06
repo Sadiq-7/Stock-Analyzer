@@ -123,8 +123,8 @@ def yearly_summary(collection, stock: str) -> None:
 
 def extreme_days(collection, direction: int) -> None:
     pipeline = [
-        {"$match": {"Return": {"$ne": None}}},
-        {"$sort": {"Return": direction}},
+        {"$match": {"ret": {"$ne": None}}},
+        {"$sort": {"ret": direction}},
         {"$limit": 5},
         {
             "$project": {
@@ -134,7 +134,7 @@ def extreme_days(collection, direction: int) -> None:
                     "$dateToString": {"format": "%Y-%m-%d", "date": "$Date"}
                 },
                 "return_pct": {
-                    "$round": [{"$multiply": ["$Return", 100]}, 1]
+                    "$round": [{"$multiply": ["$ret", 100]}, 1]
                 },
             }
         },
