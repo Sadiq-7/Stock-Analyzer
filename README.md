@@ -35,7 +35,6 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -m pip install -e .
 ```
 
 If PowerShell prevents virtual-environment activation, use the interpreter
@@ -74,7 +73,6 @@ python -m stock_market_analysis charts
 After activating the project environment and installing the requirements:
 
 ```powershell
-python -m pip install -e .
 python -m streamlit run app.py
 ```
 

@@ -1,14 +1,1 @@
-# Dashboard and charting
-matplotlib==3.11.2
-plotly>=5.24,<7
-seaborn==0.13.2
-streamlit>=1.49,<2
-
-# Data processing and Parquet
-numpy==2.5.4
-pandas==2.3.3
-pyarrow==26.0.0
-pyspark==4.2.0
-
-# MongoDB integration
-pymongo==4.19.0
+-e .
